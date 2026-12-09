@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "bna": {
+      "command": "python",
+      "args": ["-m", "server"],
+      "cwd": "/caminho/para/bna-mcp"
+    }
+  }
+}
