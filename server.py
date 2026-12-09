@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""BNA MCP: dados oficiais do Banco Nacional de Angola.
+"""BNA MCP: taxas de câmbio públicas do Banco Nacional de Angola.
 
-Taxas de câmbio de referência, inflação, taxas de juro (LUIBOR, Taxa BNA,
-Facilidades de Liquidez) e reservas internacionais.
-
-Servidor não-oficial, apenas de leitura, usa endpoints públicos do bna.ao.
+Servidor não-oficial, read-only. Não constitui aconselhamento financeiro.
 """
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import time
-from typing import Any, Optional
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Any
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -19,21 +18,20 @@ from mcp.server.fastmcp import FastMCP
 mcp = FastMCP("bna")
 
 BASE_URL = "https://www.bna.ao"
-CACHE_TTL = int(os.getenv("BNA_CACHE_TTL", "900"))  # 15 min default
-TIMEOUT = float(os.getenv("BNA_TIMEOUT", "25"))
-
+CACHE_TTL = max(0, int(os.getenv("BNA_CACHE_TTL", "900")))
+TIMEOUT = max(1.0, float(os.getenv("BNA_TIMEOUT", "25")))
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
+    "User-Agent": "bna-mcp/0.1.0 (unofficial read-only client)",
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "pt-PT,pt;q=0.9,en;q=0.8",
     "Referer": f"{BASE_URL}/",
 }
 
-# tipocambio: B = Venda (bank sells FX to client), G = Compra (bank buys FX)
+# API do BNA: B = venda do banco; G = compra pelo banco.
 TIPO_VENDA = "B"
 TIPO_COMPRA = "G"
 
-_client: Optional[httpx.AsyncClient] = None
+_client: httpx.AsyncClient | None = None
 _client_lock = asyncio.Lock()
 _cache: dict[str, tuple[float, Any]] = {}
 
@@ -42,56 +40,81 @@ def _cached(key: str) -> Any | None:
     entry = _cache.get(key)
     if entry and entry[0] > time.monotonic():
         return entry[1]
-    if entry:
-        _cache.pop(key, None)
+    _cache.pop(key, None)
     return None
 
 
 def _remember(key: str, value: Any) -> Any:
-    _cache[key] = (time.monotonic() + CACHE_TTL, value)
+    if CACHE_TTL:
+        _cache[key] = (time.monotonic() + CACHE_TTL, value)
     return value
 
 
 async def _get_client() -> httpx.AsyncClient:
     global _client
-    if _client is not None:
-        return _client
-    async with _client_lock:
-        if _client is None:
-            _client = httpx.AsyncClient(
-                headers=HEADERS,
-                timeout=TIMEOUT,
-                follow_redirects=True,
-            )
+    if _client is None or _client.is_closed:
+        async with _client_lock:
+            if _client is None or _client.is_closed:
+                _client = httpx.AsyncClient(
+                    headers=HEADERS,
+                    timeout=httpx.Timeout(TIMEOUT),
+                    follow_redirects=True,
+                )
     return _client
 
 
-async def _get_json(path: str, params: dict | None = None) -> dict:
+async def _get_json(path: str, params: dict[str, str] | None = None) -> dict:
     client = await _get_client()
-    url = f"{BASE_URL}{path}"
-    r = await client.get(url, params=params)
-    r.raise_for_status()
-    return r.json()
+    response = await client.get(f"{BASE_URL}{path}", params=params)
+    response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise RuntimeError("Resposta do BNA não é JSON válido.") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError("Formato inesperado na resposta do BNA.")
+    return payload
 
 
 def _unwrap(payload: dict) -> list[dict]:
-    if not payload.get("success"):
-        raise RuntimeError(f"BNA API retornou success=false: {payload}")
+    if payload.get("success") is not True:
+        raise RuntimeError("BNA API indicou uma resposta sem sucesso.")
     data = payload.get("genericResponse")
     if data is None:
         return []
-    return data if isinstance(data, list) else [data]
+    items = data if isinstance(data, list) else [data]
+    if not all(isinstance(item, dict) for item in items):
+        raise RuntimeError("Formato inesperado dos dados do BNA.")
+    return items
 
 
-# ---------------------------------------------------------------- Currencies
+def _positive_decimal(value: float, field: str = "valor") -> Decimal:
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"{field} deve ser um número válido.") from exc
+    if not number.is_finite() or number < 0:
+        raise ValueError(f"{field} deve ser finito e não negativo.")
+    return number
+
+
+def _decimal_rate(value: Any) -> Decimal:
+    try:
+        rate = Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise RuntimeError("Taxa de câmbio inválida recebida do BNA.") from exc
+    if not rate.is_finite() or rate <= 0:
+        raise RuntimeError("Taxa de câmbio do BNA deve ser positiva e finita.")
+    return rate
+
+
+def _rounded(value: Decimal, places: str = "0.01") -> float:
+    return float(value.quantize(Decimal(places), rounding=ROUND_HALF_UP))
+
 
 @mcp.tool()
 async def bna_list_currencies() -> list[dict]:
-    """Lista todas as moedas suportadas pelo BNA para taxas de câmbio.
-
-    Devolve código ISO, designação em português e id interno. Útil antes de
-    chamar bna_exchange_rate para ver que códigos aceita.
-    """
+    """Lista as moedas disponíveis no BNA (código, designação e identificador)."""
     cached = _cached("currencies")
     if cached is not None:
         return cached
@@ -99,131 +122,106 @@ async def bna_list_currencies() -> list[dict]:
     return _remember("currencies", _unwrap(payload))
 
 
-# ---------------------------------------------------------------- Exchange rates
-
 @mcp.tool()
-async def bna_exchange_rate(
-    moeda: str,
-    tipo: str = "ambos",
-) -> dict:
-    """Taxa de câmbio oficial de referência do BNA para uma moeda vs Kwanza (AOA).
+async def bna_exchange_rate(moeda: str, tipo: str = "ambos") -> dict:
+    """Taxas de referência BNA para moeda/AOA: venda, compra ou ambas.
 
-    Args:
-        moeda: Código ISO da moeda (ex.: "USD", "EUR", "ZAR", "CNY", "BRL").
-            Case-insensitive. Lista completa em bna_list_currencies.
-        tipo: "venda" (quanto custa 1 unidade da moeda em AOA, para o cliente),
-            "compra" (quanto o banco paga ao receber a moeda), ou "ambos" (default).
-
-    Devolve dict com taxa de venda/compra, data da taxa e designação da moeda.
+    venda: preço a que o banco vende divisas ao cliente.
+    compra: preço a que o banco compra divisas ao cliente.
     """
-    moeda_norm = moeda.strip().lower()
-    tipo_norm = tipo.strip().lower()
+    if not isinstance(moeda, str) or not moeda.strip():
+        raise ValueError("moeda deve ser um código ISO não vazio.")
+    moeda_norm = moeda.strip().upper()
+    tipo_norm = tipo.strip().lower() if isinstance(tipo, str) else ""
+    choices = {
+        "venda": [("venda", TIPO_VENDA)],
+        "sell": [("venda", TIPO_VENDA)],
+        "compra": [("compra", TIPO_COMPRA)],
+        "buy": [("compra", TIPO_COMPRA)],
+        "ambos": [("venda", TIPO_VENDA), ("compra", TIPO_COMPRA)],
+        "both": [("venda", TIPO_VENDA), ("compra", TIPO_COMPRA)],
+    }
+    if tipo_norm not in choices:
+        raise ValueError("tipo inválido: usa 'venda', 'compra' ou 'ambos'.")
 
-    tipos_a_pedir: list[tuple[str, str]] = []
-    if tipo_norm in ("venda", "ambos", "both", "sell"):
-        tipos_a_pedir.append(("venda", TIPO_VENDA))
-    if tipo_norm in ("compra", "ambos", "both", "buy"):
-        tipos_a_pedir.append(("compra", TIPO_COMPRA))
-    if not tipos_a_pedir:
-        raise ValueError(f"tipo inválido: {tipo!r}. Usa 'venda', 'compra' ou 'ambos'.")
-
-    resultado: dict[str, Any] = {"moeda": moeda.upper()}
-    for nome, codigo in tipos_a_pedir:
-        payload = await _get_json(
-            "/service/rest/taxas/get/taxa/referencia",
-            params={"moeda": moeda_norm, "tipocambio": codigo},
-        )
-        itens = _unwrap(payload)
-        if not itens:
-            raise RuntimeError(f"Sem dados para {moeda} ({nome}).")
-        item = itens[0]
-        resultado[nome] = item["taxa"]
-        resultado["data"] = item.get("data")
-        resultado["designacao"] = item.get("designacaoMoeda")
-    return resultado
+    result: dict[str, Any] = {"moeda": moeda_norm}
+    for label, api_type in choices[tipo_norm]:
+        cache_key = f"rate:{moeda_norm}:{api_type}"
+        cached = _cached(cache_key)
+        if cached is None:
+            payload = await _get_json(
+                "/service/rest/taxas/get/taxa/referencia",
+                params={"moeda": moeda_norm.lower(), "tipocambio": api_type},
+            )
+            items = _unwrap(payload)
+            if not items:
+                raise RuntimeError(f"Sem dados de taxa para {moeda_norm} ({label}).")
+            item = items[0]
+            cached = {
+                "taxa": str(_decimal_rate(item.get("taxa"))),
+                "data": item.get("data"),
+                "designacao": item.get("designacaoMoeda"),
+            }
+            _remember(cache_key, cached)
+        result[label] = float(_decimal_rate(cached["taxa"]))
+        result["data"] = cached.get("data")
+        result["designacao"] = cached.get("designacao")
+    return result
 
 
 @mcp.tool()
 async def bna_exchange_rates_main() -> dict:
-    """Taxas de câmbio do dia para as principais moedas: USD, EUR, ZAR.
-
-    Atalho que devolve as três taxas num só pedido.
-    """
-    moedas = ["USD", "EUR", "ZAR"]
-    results = await asyncio.gather(*(bna_exchange_rate(m, "venda") for m in moedas))
-    return {
-        "data": results[0].get("data"),
-        "taxas": {r["moeda"]: r["venda"] for r in results},
-    }
+    """Taxas de venda de referência para USD, EUR e ZAR."""
+    results = await asyncio.gather(*(bna_exchange_rate(currency, "venda") for currency in ("USD", "EUR", "ZAR")))
+    return {"data": results[0].get("data"), "taxas": {item["moeda"]: item["venda"] for item in results}}
 
 
 @mcp.tool()
-async def bna_convert(
-    valor: float,
-    de_moeda: str,
-    para_moeda: str = "AOA",
-) -> dict:
-    """Converte um valor entre duas moedas usando a taxa oficial BNA.
+async def bna_convert(valor: float, de_moeda: str, para_moeda: str = "AOA") -> dict:
+    """Converte usando taxas BNA e a perspectiva correta compra/venda.
 
-    Args:
-        valor: Montante a converter.
-        de_moeda: Moeda de origem (código ISO).
-        para_moeda: Moeda de destino (default AOA).
-
-    Exemplo: bna_convert(100, "USD") devolve o equivalente em Kwanzas.
-    Suporta também conversão de AOA para outra moeda e cross rates (via AOA).
+    Divisas→AOA aplica compra (BNA compra a moeda do cliente).
+    AOA→divisas aplica venda (BNA vende a moeda ao cliente).
+    Cross-rate: origem compra e destino venda, via AOA.
     """
-    de = de_moeda.strip().upper()
-    para = para_moeda.strip().upper()
+    amount = _positive_decimal(valor)
+    if not isinstance(de_moeda, str) or not de_moeda.strip():
+        raise ValueError("de_moeda deve ser um código ISO não vazio.")
+    if not isinstance(para_moeda, str) or not para_moeda.strip():
+        raise ValueError("para_moeda deve ser um código ISO não vazio.")
+    source, target = de_moeda.strip().upper(), para_moeda.strip().upper()
 
-    if de == para:
-        return {"valor_original": valor, "de": de, "para": para, "resultado": valor}
+    if source == target:
+        return {"valor_original": float(amount), "de": source, "para": target, "resultado": float(amount)}
 
-    if para == "AOA":
-        taxa = (await bna_exchange_rate(de, "venda"))["venda"]
-        return {
-            "valor_original": valor,
-            "de": de,
-            "para": "AOA",
-            "taxa": taxa,
-            "resultado": round(valor * taxa, 2),
-        }
-    if de == "AOA":
-        taxa = (await bna_exchange_rate(para, "venda"))["venda"]
-        return {
-            "valor_original": valor,
-            "de": "AOA",
-            "para": para,
-            "taxa_inversa": taxa,
-            "resultado": round(valor / taxa, 4),
-        }
+    if target == "AOA":
+        rate = _decimal_rate((await bna_exchange_rate(source, "compra"))["compra"])
+        result = amount * rate
+        return {"valor_original": float(amount), "de": source, "para": target, "taxa": float(rate), "tipo_taxa": "compra", "resultado": _rounded(result)}
 
-    # Cross rate: converte via AOA
-    taxa_de = (await bna_exchange_rate(de, "venda"))["venda"]
-    taxa_para = (await bna_exchange_rate(para, "venda"))["venda"]
-    aoa = valor * taxa_de
-    resultado = aoa / taxa_para
+    if source == "AOA":
+        rate = _decimal_rate((await bna_exchange_rate(target, "venda"))["venda"])
+        result = amount / rate
+        return {"valor_original": float(amount), "de": source, "para": target, "taxa": float(rate), "tipo_taxa": "venda", "resultado": _rounded(result, "0.0001")}
+
+    source_rate = _decimal_rate((await bna_exchange_rate(source, "compra"))["compra"])
+    target_rate = _decimal_rate((await bna_exchange_rate(target, "venda"))["venda"])
+    result = (amount * source_rate) / target_rate
     return {
-        "valor_original": valor,
-        "de": de,
-        "para": para,
-        "via": "AOA",
-        "taxa_de": taxa_de,
-        "taxa_para": taxa_para,
-        "resultado": round(resultado, 4),
+        "valor_original": float(amount), "de": source, "para": target, "via": "AOA",
+        "taxa_de_compra": float(source_rate), "taxa_para_venda": float(target_rate),
+        "resultado": _rounded(result, "0.0001"),
     }
 
-
-# ---------------------------------------------------------------- Health check
 
 @mcp.tool()
 async def bna_health() -> dict:
-    """Verifica se o endpoint do BNA está acessível e devolve a última taxa USD."""
+    """Verifica acesso ao endpoint de taxas BNA; não expõe detalhes internos."""
     try:
         usd = await bna_exchange_rate("USD", "venda")
         return {"status": "ok", "fonte": BASE_URL, "exemplo_usd": usd}
-    except Exception as e:
-        return {"status": "erro", "fonte": BASE_URL, "detalhe": str(e)}
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        return {"status": "erro", "fonte": BASE_URL, "detalhe": type(exc).__name__}
 
 
 if __name__ == "__main__":
