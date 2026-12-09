@@ -6,7 +6,6 @@ Servidor não-oficial, read-only. Não constitui aconselhamento financeiro.
 from __future__ import annotations
 
 import asyncio
-import math
 import os
 import time
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
