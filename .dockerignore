@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.egg-info/
+.env
+.git/
+.github/
+tests/
+README.md
+CHANGELOG.md
+LICENSE
