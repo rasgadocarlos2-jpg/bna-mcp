@@ -1,6 +1,5 @@
 # BNA MCP
 
-[![tests](https://github.com/rasgadocarlos2-jpg/bna-mcp/actions/workflows/test.yml/badge.svg)](https://github.com/rasgadocarlos2-jpg/bna-mcp/actions/workflows/test.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![glama.ai/mcp](https://img.shields.io/badge/glama.ai-MCP-purple.svg)](https://glama.ai/mcp/servers)
@@ -113,7 +112,7 @@ pip install pytest
 pytest tests/ -v
 ```
 
-CI corre em cada push via GitHub Actions (Python 3.11 e 3.12).
+14 testes unitários cobrem validação de inputs, parsing de respostas e a tool pura `bna_calculate_spread`.
 
 ## Roadmap
 

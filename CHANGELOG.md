@@ -15,7 +15,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automatic retries with exponential backoff on 5xx and network errors (`BNA_MAX_RETRIES`, `BNA_BACKOFF_BASE`).
 - Dedicated `BNAUnavailable` exception for transient upstream failures.
 - Dockerfile with non-root user and `.dockerignore`.
-- GitHub Actions CI running pytest on Python 3.11 and 3.12.
 
 ### Changed
 - `bna_list_currencies` now returns `{moedas, total, _meta}` instead of a bare list.
